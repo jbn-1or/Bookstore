@@ -8,6 +8,7 @@
 #include <limits>
 #include <stdexcept>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 const int MAX_ENTRIES_PER_BLOCK = 500;
@@ -31,6 +32,8 @@ class BlockListManager {
     int first = header_size;
     // Only the last key of each nonempty block is needed to locate its records.
     std::vector<Boundary> blocks;
+    std::unordered_map<int, int> predecessor;
+    std::vector<int> empty_blocks;
 
     typename std::vector<Boundary>::iterator locate(const Entry& entry) {
         return std::lower_bound(blocks.begin(), blocks.end(), entry,
@@ -77,6 +80,7 @@ public:
         const auto block_size = static_cast<std::streamoff>(sizeof(Block));
         auto remaining = (length - header_size) / block_size;
         bool ordered = true;
+        int previous = -1;
         Block block{};
         for (int offset = first; offset != -1; offset = block.next) {
             if (offset < header_size || offset > length - block_size
@@ -84,6 +88,8 @@ public:
                 throw std::runtime_error("Invalid block offset: " + filename);
             }
             read_block(offset, block);
+            predecessor.emplace(offset, previous);
+            previous = offset;
             if (block.size > 0) {
                 if (!scan_unsorted && ordered) {
                     ordered = (blocks.empty() || blocks.back().last < block.entries[0])
@@ -91,6 +97,8 @@ public:
                             [](const Entry& a, const Entry& b) { return !(a < b); }) == block.entries + block.size;
                 }
                 blocks.push_back({offset, block.entries[block.size - 1]});
+            } else if (offset != first) {
+                empty_blocks.push_back(offset);
             }
         }
         if (first == -1) throw std::runtime_error("Missing first block: " + filename);
@@ -105,6 +113,8 @@ public:
                 });
                 std::swap(first, repaired.first);
                 blocks.swap(repaired.blocks);
+                predecessor.swap(repaired.predecessor);
+                empty_blocks.swap(repaired.empty_blocks);
             }
             file.close();
             if (std::rename(temporary.c_str(), filename.c_str()) != 0) {
@@ -150,16 +160,38 @@ public:
         const int total = current.size + 1;
         current.size = total / 2;
         next.size = total - current.size;
-        next.next = current.next;
         std::copy_n(sorted, current.size, current.entries);
         std::copy_n(sorted + current.size, next.size, next.entries);
-        file.seekp(0, std::ios::end);
-        const std::streamoff new_offset = file.tellp();
-        if (new_offset > std::numeric_limits<int>::max()) {
-            throw std::runtime_error("Block storage limit exceeded");
+
+        int new_offset;
+        if (empty_blocks.empty()) {
+            file.seekp(0, std::ios::end);
+            const std::streamoff end_offset = file.tellp();
+            if (end_offset > std::numeric_limits<int>::max()) {
+                throw std::runtime_error("Block storage limit exceeded");
+            }
+            new_offset = static_cast<int>(end_offset);
+        } else {
+            // Detach the empty slot before linking it at the split's sorted position.
+            new_offset = empty_blocks.back();
+            empty_blocks.pop_back();
+            const int previous = predecessor.at(new_offset);
+            int successor;
+            file.seekg(new_offset);
+            file.read(reinterpret_cast<char*>(&successor), sizeof(successor));
+            if (previous == block->offset) {
+                current.next = successor;
+            } else {
+                file.seekp(previous);
+                file.write(reinterpret_cast<const char*>(&successor), sizeof(successor));
+            }
+            if (successor != -1) predecessor[successor] = previous;
         }
-        current.next = static_cast<int>(new_offset);
-        file.write(reinterpret_cast<const char*>(&next), sizeof(next));
+        next.next = current.next;
+        predecessor[new_offset] = block->offset;
+        if (next.next != -1) predecessor[next.next] = new_offset;
+        current.next = new_offset;
+        write_block(new_offset, next);
         write_block(block->offset, current);
         block->last = current.entries[current.size - 1];
         blocks.insert(block + 1, {current.next, next.entries[next.size - 1]});
@@ -192,8 +224,10 @@ public:
         *(end - 1) = Entry{};
         --current.size;
         write_block(block->offset, current);
-        if (current.size == 0) blocks.erase(block);
-        else block->last = current.entries[current.size - 1];
+        if (current.size == 0) {
+            if (block->offset != first) empty_blocks.push_back(block->offset);
+            blocks.erase(block);
+        } else block->last = current.entries[current.size - 1];
     }
 
     bool findEntry(const std::string& index, std::vector<Entry>& result) {

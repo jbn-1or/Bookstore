@@ -1,346 +1,140 @@
 #!/usr/bin/env python3
-# -*- coding: utf-8 -*-
-"""
-测试点运行脚本
-自动运行testcases文件夹中的所有测试点并比对结果
-"""
+"""Run testcase groups, preserving data only between points of the same group."""
 
 import json
+import math
 import os
 import subprocess
-import time
 import sys
+import tempfile
+import time
+from itertools import zip_longest
 from pathlib import Path
 
-# 配置项
-EXECUTABLE = './code'  # 可执行文件路径，根据实际情况修改
-CONFIG_FILE = 'testcases/config.json'
-TESTCASES_DIR = 'testcases'
-OUTPUT_DIR = 'test_output'  # 存储测试输出
-DATA_DIR = 'test_data'  # 程序运行时产生数据文件的目录
 
-# 颜色输出
-class Colors:
-    GREEN = '\033[92m'
-    RED = '\033[91m'
-    YELLOW = '\033[93m'
-    BLUE = '\033[94m'
-    CYAN = '\033[96m'
-    ENDC = '\033[0m'
-    BOLD = '\033[1m'
+EXECUTABLE = Path("code")
+TESTCASES = Path("testcases")
+OUTPUT = Path("test_output")
+TIMEOUT = 10
 
-def print_colored(text, color):
-    """彩色输出"""
-    print(f"{color}{text}{Colors.ENDC}")
 
-def clean_data_files():
-    """清理程序运行产生的数据文件"""
-    import shutil
-    # 删除整个数据目录
-    if os.path.exists(DATA_DIR):
-        try:
-            shutil.rmtree(DATA_DIR)
-        except Exception as e:
-            print(f"警告: 清理数据目录失败: {e}")
-    # 重新创建空目录
-    os.makedirs(DATA_DIR, exist_ok=True)
+def load_groups(path):
+    groups = json.loads(path.read_text(encoding="utf-8"))["Groups"]
+    if not isinstance(groups, list) or not groups:
+        raise ValueError("Groups 必须是非空列表")
+    names = set()
+    for group in groups:
+        name = group["GroupName"]
+        score = group["GroupScore"]
+        points = group["TestPoints"]
+        if (not isinstance(name, str) or not name or name in (".", "..")
+                or Path(name).name != name or name in names):
+            raise ValueError(f"无效或重复的组名: {name!r}")
+        if type(score) not in (int, float) or score < 0 or (type(score) is float and not math.isfinite(score)):
+            raise ValueError(f"{name}: 无效的 GroupScore")
+        if (not isinstance(points, list) or not points
+                or any(type(point) is not int or point < 0 for point in points)
+                or len(set(points)) != len(points)):
+            raise ValueError(f"{name}: TestPoints 必须是非空且无重复的非负整数列表")
+        names.add(name)
+    return groups
 
-def load_config():
-    """加载配置文件"""
-    with open(CONFIG_FILE, 'r', encoding='utf-8') as f:
-        return json.load(f)
 
-def run_single_test(test_point_id, input_file, time_limit_ms=10000):
-    """
-    运行单个测试点
-    
-    Args:
-        test_point_id: 测试点编号
-        input_file: 输入文件路径
-        time_limit_ms: 时间限制（毫秒）
-    
-    Returns:
-        tuple: (是否成功, 输出内容, 运行时间, 错误信息)
-    """
-    output_file = os.path.join(OUTPUT_DIR, f'{test_point_id}.out')
-    
-    try:
-        start_time = time.time()
-        with open(input_file, 'r') as fin:
-            with open(output_file, 'w') as fout:
-                process = subprocess.Popen(
-                    [os.path.abspath(EXECUTABLE)],
-                    stdin=fin,
-                    stdout=fout,
-                    stderr=subprocess.PIPE,
-                    text=True,
-                    cwd=DATA_DIR  # 在数据目录中运行程序
-                )
-                
-                # 等待进程结束，设置超时
-                timeout_sec = time_limit_ms / 1000.0
-                try:
-                    stderr_output = process.communicate(timeout=timeout_sec)[1]
-                    elapsed_time = (time.time() - start_time) * 1000  # 转换为毫秒
-                    
-                    if process.returncode != 0:
-                        return False, None, elapsed_time, f"运行时错误 (返回码: {process.returncode})\n{stderr_output}"
-                    
-                    with open(output_file, 'r') as f:
-                        output = f.read()
-                    
-                    return True, output, elapsed_time, None
-                    
-                except subprocess.TimeoutExpired:
-                    process.kill()
-                    elapsed_time = (time.time() - start_time) * 1000
-                    return False, None, elapsed_time, f"超时 (限制: {time_limit_ms}ms)"
-                    
-    except FileNotFoundError:
-        return False, None, 0, f"可执行文件未找到: {EXECUTABLE}"
-    except Exception as e:
-        return False, None, 0, f"运行错误: {str(e)}"
+def compare_output(actual, expected):
+    # Allow platform line endings, but keep significant blanks, tabs and final newlines.
+    actual = actual.replace(b"\r\n", b"\n")
+    expected = expected.replace(b"\r\n", b"\n")
+    if actual == expected:
+        return None
 
-def compare_output(output, answer_file):
-    """
-    比对输出和标准答案
-    
-    Args:
-        output: 程序输出
-        answer_file: 标准答案文件路径
-    
-    Returns:
-        tuple: (是否正确, 差异信息)
-    """
-    if not os.path.exists(answer_file):
-        return None, "标准答案文件不存在"
-    
-    with open(answer_file, 'r') as f:
-        answer = f.read()
-    
-    # 规范化输出（去除行末空格和文件末空行）
-    output_lines = [line.rstrip() for line in output.splitlines()]
-    answer_lines = [line.rstrip() for line in answer.splitlines()]
-    
-    # 去除末尾的空行
-    while output_lines and not output_lines[-1]:
-        output_lines.pop()
-    while answer_lines and not answer_lines[-1]:
-        answer_lines.pop()
-    
-    if output_lines == answer_lines:
-        return True, None
-    
-    # 生成差异信息
-    diff_info = []
-    max_lines = max(len(output_lines), len(answer_lines))
-    for i in range(max_lines):
-        out_line = output_lines[i] if i < len(output_lines) else "<EOF>"
-        ans_line = answer_lines[i] if i < len(answer_lines) else "<EOF>"
-        if out_line != ans_line:
-            diff_info.append(f"第 {i+1} 行不同:")
-            diff_info.append(f"  输出: {out_line}")
-            diff_info.append(f"  答案: {ans_line}")
-            if len(diff_info) >= 10:  # 只显示前几个差异
-                diff_info.append("  ...")
-                break
-    
-    return False, "\n".join(diff_info)
+    def describe(line):
+        return "<EOF>" if line is None else repr(line[:160]) + ("..." if len(line) > 160 else "")
 
-def run_test_group(group):
-    """
-    运行一个测试组
-    
-    Args:
-        group: 测试组配置
-    
-    Returns:
-        tuple: (通过数, 总数, 详细结果列表)
-    """
-    group_name = group['GroupName']
-    test_points = group['TestPoints']
-    group_dir = os.path.join(TESTCASES_DIR, group_name)
-    
-    # 每个测试组开始前清理数据文件
-    clean_data_files()
-    
+    pairs = zip_longest(actual.splitlines(keepends=True), expected.splitlines(keepends=True))
+    for number, (output, answer) in enumerate(pairs, 1):
+        if output != answer:
+            return f"第 {number} 行不同: 输出 {describe(output)}，答案 {describe(answer)}"
+
+
+def run_group(group, executable, output_root):
+    name = group["GroupName"]
+    directory = TESTCASES / name
     passed = 0
-    total = len(test_points)
-    results = []
-    
-    for idx, point_id in enumerate(test_points, 1):
-        input_file = os.path.join(group_dir, f'{point_id}.in')
-        answer_file = os.path.join(group_dir, f'{point_id}.out')
-        
-        # 实时显示当前运行的测试点
-        print(f"  运行测试点 {point_id:3d} ({idx}/{total})...", end='', flush=True)
-        
-        if not os.path.exists(input_file):
-            print(f" {Colors.YELLOW}跳过{Colors.ENDC}")
-            results.append({
-                'id': point_id,
-                'status': 'SKIP',
-                'message': '输入文件不存在',
-                'time': 0
-            })
-            continue
-        
-        # 运行测试
-        success, output, elapsed_time, error = run_single_test(point_id, input_file)
-        
-        if not success:
-            print(f" {Colors.RED}✗ 错误{Colors.ENDC} ({elapsed_time:.1f}ms)")
-            results.append({
-                'id': point_id,
-                'status': 'ERROR',
-                'message': error,
-                'time': elapsed_time
-            })
-            break  # 遇到错误立即停止
-        
-        # 比对结果
-        correct, diff = compare_output(output, answer_file)
-        
-        if correct is None:
-            print(f" {Colors.YELLOW}? 无答案{Colors.ENDC}")
-            results.append({
-                'id': point_id,
-                'status': 'NO_ANS',
-                'message': diff,
-                'time': elapsed_time
-            })
-            break  # 遇到无答案立即停止
-        elif correct:
-            print(f" {Colors.GREEN}✓ 通过{Colors.ENDC} ({elapsed_time:.1f}ms)")
-            passed += 1
-            results.append({
-                'id': point_id,
-                'status': 'PASS',
-                'message': None,
-                'time': elapsed_time
-            })
-            # 删除通过的测试点的输出文件
+    points = group["TestPoints"]
+    with tempfile.TemporaryDirectory(prefix="bookstore-test-") as data_directory:
+        for point in points:
+            input_path = directory / f"{point}.in"
+            answer_path = directory / f"{point}.out"
+            stdout = None
+            start = time.monotonic()
             try:
-                os.remove(os.path.join(OUTPUT_DIR, f'{point_id}.out'))
-            except:
-                pass
-        else:
-            print(f" {Colors.RED}✗ 错误{Colors.ENDC} ({elapsed_time:.1f}ms)")
-            results.append({
-                'id': point_id,
-                'status': 'WRONG',
-                'message': diff,
-                'time': elapsed_time
-            })
-            break  # 遇到答案错误立即停止
-    # 测试组结束后再次清理数据文件
-    clean_data_files()
-    
-    
-    return passed, total, results
+                expected = answer_path.read_bytes()
+                with input_path.open("rb") as source:
+                    result = subprocess.run([executable], stdin=source, capture_output=True,
+                                            cwd=data_directory, timeout=TIMEOUT)
+                stdout = result.stdout
+                if result.returncode:
+                    error = f"运行时错误 ({result.returncode}): {result.stderr.decode(errors='replace')}"
+                else:
+                    error = compare_output(stdout, expected)
+            except subprocess.TimeoutExpired as exc:
+                stdout = exc.stdout
+                error = f"超时 ({TIMEOUT}s)"
+            except OSError as exc:
+                error = str(exc)
 
-def print_result(result):
-    """打印单个测试结果"""
-    status = result['status']
-    test_id = result['id']
-    time_ms = result['time']
-    
-    if status == 'PASS':
-        print_colored(f"  ✓ 测试点 {test_id:3d}: 通过 ({time_ms:.1f}ms)", Colors.GREEN)
-    elif status == 'WRONG':
-        print_colored(f"  ✗ 测试点 {test_id:3d}: 答案错误 ({time_ms:.1f}ms)", Colors.RED)
-        if result['message']:
-            print(f"    {result['message']}")
-    elif status == 'ERROR':
-        print_colored(f"  ✗ 测试点 {test_id:3d}: {result['message']}", Colors.RED)
-    elif status == 'NO_ANS':
-        print_colored(f"  ? 测试点 {test_id:3d}: {result['message']}", Colors.YELLOW)
-    elif status == 'SKIP':
-        print_colored(f"  - 测试点 {test_id:3d}: {result['message']}", Colors.YELLOW)
+            elapsed = (time.monotonic() - start) * 1000
+            if error is None:
+                passed += 1
+                print(f"  测试点 {point}: 通过 ({elapsed:.1f} ms)")
+                continue
+
+            print(f"  测试点 {point}: 失败 ({elapsed:.1f} ms): {error}")
+            if stdout is not None:
+                try:
+                    if output_root is None:
+                        OUTPUT.mkdir(exist_ok=True)
+                        output_root = Path(tempfile.mkdtemp(prefix="run-", dir=OUTPUT))
+                    output = output_root / name / f"{point}.out"
+                    output.parent.mkdir(exist_ok=True)
+                    output.write_bytes(stdout)
+                    print(f"  实际输出: {output}")
+                except OSError as exc:
+                    print(f"  无法保存实际输出: {exc}", file=sys.stderr)
+            remaining = len(points) - passed - 1
+            if remaining:
+                print(f"  本组剩余 {remaining} 个依赖测试点未运行")
+            break
+    return passed, output_root
+
 
 def main():
-    """主函数"""
-    print_colored("=" * 60, Colors.CYAN)
-    print_colored("Bookstore 测试运行器", Colors.BOLD)
-    print_colored("=" * 60, Colors.CYAN)
-    print()
-    
-    # 检查可执行文件
-    if not os.path.exists(EXECUTABLE):
-        print_colored(f"错误: 找不到可执行文件 {EXECUTABLE}", Colors.RED)
-        print("请先编译程序或修改脚本中的 EXECUTABLE 变量")
-        sys.exit(1)
-    
-    # 创建输出目录和数据目录
-    os.makedirs(OUTPUT_DIR, exist_ok=True)
-    os.makedirs(DATA_DIR, exist_ok=True)
-    
-    # 加载配置
+    config = TESTCASES / "config.json"
+    executable = EXECUTABLE.resolve()
+    if not executable.is_file() or not os.access(executable, os.X_OK):
+        print(f"找不到可运行的程序: {executable}", file=sys.stderr)
+        return 2
     try:
-        config = load_config()
-    except Exception as e:
-        print_colored(f"错误: 无法加载配置文件: {e}", Colors.RED)
-        sys.exit(1)
-    
-    # 运行所有测试组
-    total_passed = 0
-    total_tests = 0
-    total_score = 0
-    max_score = 0
-    
-    for group_idx, group in enumerate(config['Groups'], 1):
-        group_name = group['GroupName']
-        group_score = group['GroupScore']
-        test_count = len(group['TestPoints'])
-        max_score += group_score
-        
-        print_colored(f"\n【{group_name}】[{group_idx}/{len(config['Groups'])}] (分值: {group_score}, 测试点: {test_count})", Colors.BLUE)
-        
-        passed, total, results = run_test_group(group)
-        total_passed += passed
-        total_tests += total
-        
-        # 打印该组详细结果（只显示错误的测试点）
-        has_error = False
-        for result in results:
-            if result['status'] != 'PASS':
-                print_result(result)
-                has_error = True
-        
-        # 计算该组得分
-        if passed == total:
-            group_earned = group_score
-            print_colored(f"  组得分: {group_earned}/{group_score} ✓ 全部通过!", Colors.GREEN)
-            total_score += group_earned
-        else:
-            print_colored(f"  组得分: 0/{group_score} (通过 {passed}/{total})", Colors.RED)
-        
-        # 如果有错误，停止后续测试组
-        if has_error:
-            print_colored(f"\n测试在 {group_name} 遇到错误，停止执行后续测试", Colors.YELLOW)
-            break
-    
-    # 打印总结
-    print_colored("\n" + "=" * 60, Colors.CYAN)
-    print_colored("测试总结", Colors.BOLD)
-    print_colored("=" * 60, Colors.CYAN)
-    print(f"通过测试点: {total_passed}/{total_tests}")
-    print(f"总得分: {total_score}/{max_score}")
-    accuracy = (total_passed / total_tests * 100) if total_tests > 0 else 0
-    print(f"正确率: {accuracy:.2f}%")
-    print_colored("=" * 60, Colors.CYAN)
-    
-    # 清理test_data文件夹
-    import shutil
-    if os.path.exists(DATA_DIR):
-        try:
-            shutil.rmtree(DATA_DIR)
-            print(f"\n已清理数据目录: {DATA_DIR}")
-        except Exception as e:
-            print(f"\n警告: 清理数据目录失败: {e}")
-    
-    # 返回状态码
-    sys.exit(0 if total_passed == total_tests else 1)
+        groups = load_groups(config)
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        print(f"无法加载配置文件 {config}: {exc}", file=sys.stderr)
+        return 2
 
-if __name__ == '__main__':
-    main()
+    output_root = None
+    passed = score = 0
+    total_tests = sum(len(group["TestPoints"]) for group in groups)
+    max_score = sum(group["GroupScore"] for group in groups)
+    for group in groups:
+        print(f"【{group['GroupName']}】")
+        group_passed, output_root = run_group(group, executable, output_root)
+        passed += group_passed
+        if group_passed == len(group["TestPoints"]):
+            score += group["GroupScore"]
+
+    print(f"通过测试点: {passed}/{total_tests}")
+    print(f"总得分: {score}/{max_score}")
+    return 0 if passed == total_tests else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

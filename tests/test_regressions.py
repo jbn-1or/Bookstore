@@ -1,5 +1,6 @@
 """Run with: python3 tests/test_regressions.py [path/to/code]"""
 
+import json
 import subprocess
 import sys
 import tempfile
@@ -12,6 +13,7 @@ from random import Random
 ROOT = "su root sjtu\n"
 EMPTY_BOOK = "a\t\t\t\t0.00\t0\n"
 EXECUTABLE = Path("./code").resolve()
+RUNNER = Path(__file__).resolve().parents[1] / "run_tests"
 
 
 class BookstoreRegressions(unittest.TestCase):
@@ -230,6 +232,123 @@ class BookstoreRegressions(unittest.TestCase):
                         cost = sum((row[1] for row in records), Decimal(0))
                         output.append(f"+ {display(income)} - {display(cost)}\n")
             self.check_output("".join(commands), "".join(output))
+
+    def test_catalog_rename_churn_reuses_empty_blocks(self):
+        count = 501
+        self.check_output(ROOT + "".join(f"select a{i:03d}\n" for i in range(count)), "")
+        storage = Path(self.data_dir) / "BooksV2.data"
+        initial_size = storage.stat().st_size
+        for cycle in range(12):
+            source, dest = ("a", "z") if cycle % 2 == 0 else ("z", "a")
+            commands = "".join(f"select {source}{i:03d}\nmodify -ISBN={dest}{i:03d}\n"
+                               for i in range(count))
+            expected = "".join(f"{dest}{i:03d}\t\t\t\t0.00\t0\n" for i in range(count))
+            self.check_output(ROOT + commands + "show\n", expected)
+        self.assertLessEqual(storage.stat().st_size, 2 * initial_size)
+
+    def test_random_catalog_and_secondary_indexes_across_restarts(self):
+        rng = Random(6251)
+        names, authors = ("A", "B"), ("X", "Y")
+        keywords = ("oak", "oak|ash", "ash", "ash|elm")
+        catalog = {}
+
+        def listing(rows):
+            return "".join(f"{isbn}\t{name}\t{author}\t{keyword}\t0.00\t0\n"
+                           for isbn, (name, author, keyword) in sorted(rows)) or "\n"
+
+        for _ in range(5):
+            commands, expected = [ROOT], []
+            for _ in range(350):
+                action = rng.choice(("upsert", "upsert", "rename", "query")) if catalog else "upsert"
+                if action == "upsert":
+                    isbn = f"b{rng.randrange(2000):04d}"
+                    name, author, keyword = rng.choice(names), rng.choice(authors), rng.choice(keywords)
+                    catalog[isbn] = (name, author, keyword)
+                    commands.append(f'select {isbn}\nmodify -name="{name}" -author="{author}" -keyword="{keyword}"\n')
+                elif action == "rename":
+                    isbn = rng.choice(list(catalog))
+                    target = f"b{rng.randrange(2000):04d}"
+                    commands.append(f"select {isbn}\nmodify -ISBN={target}\n")
+                    if target in catalog:
+                        expected.append("Invalid\n")
+                    else:
+                        catalog[target] = catalog.pop(isbn)
+                else:
+                    field, column, choices = rng.choice((
+                        ("name", 0, names), ("author", 1, authors), ("keyword", 2, ("oak", "ash", "elm")),
+                    ))
+                    value = rng.choice(choices)
+                    commands.append(f'show -{field}="{value}"\n')
+                    expected.append(listing((isbn, fields) for isbn, fields in catalog.items()
+                                            if value in fields[column].split("|")))
+            self.check_output("".join(commands) + "show\n", "".join(expected) + listing(catalog.items()))
+
+
+class TestRunnerRegressions(unittest.TestCase):
+    def setUp(self):
+        workspace = tempfile.TemporaryDirectory()
+        self.addCleanup(workspace.cleanup)
+        self.directory = Path(workspace.name)
+        (self.directory / "code").symlink_to(EXECUTABLE)
+        self.fixtures = self.directory / "testcases"
+        self.fixtures.mkdir()
+
+    def fixtures_for(self, groups):
+        config = []
+        for name, score, points in groups:
+            config.append(dict(GroupName=name, GroupScore=score, TestPoints=[point[0] for point in points]))
+            group = self.fixtures / name
+            group.mkdir()
+            for point, source, answer in points:
+                if source is not None:
+                    (group / f"{point}.in").write_bytes(source)
+                if answer is not None:
+                    (group / f"{point}.out").write_bytes(answer)
+        (self.fixtures / "config.json").write_text(json.dumps(dict(Groups=config)), encoding="utf-8")
+
+    def run_runner(self):
+        return subprocess.run([str(RUNNER)], cwd=self.directory, text=True, encoding="utf-8",
+                              capture_output=True, timeout=10)
+
+    def test_empty_line_matters_and_later_groups_are_scored(self):
+        self.fixtures_for([
+            ("fail", 30, [(1, b"quit\n", b"\n"), (2, b"", b"")]),
+            ("pass", 70, [(1, b"show\n", b"Invalid\r\n")]),
+        ])
+        result = self.run_runner()
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("1/3", result.stdout)
+        self.assertIn("70/100", result.stdout)
+        self.assertIn("<EOF>", result.stdout)
+        output_files = list((self.directory / "test_output").glob("run-*/fail/1.out"))
+        self.assertEqual(len(output_files), 1)
+        self.assertEqual(output_files[0].read_bytes(), b"")
+
+    def test_group_data_persists_only_within_group(self):
+        self.fixtures_for([
+            ("persist", 4, [(1, b"register guest1 pw Name\n", b""), (2, b"su guest1 pw\nshow\n", b"\n")]),
+            ("fresh", 6, [(1, b"su guest1 pw\nshow\n", b"Invalid\nInvalid\n")]),
+        ])
+        user_directory = self.directory / "test_data"
+        user_directory.mkdir()
+        sentinel = user_directory / "keep"
+        sentinel.touch()
+        result = self.run_runner()
+        self.assertEqual(result.returncode, 0, (result.stdout, result.stderr))
+        self.assertIn("3/3", result.stdout)
+        self.assertIn("10/10", result.stdout)
+        self.assertTrue(sentinel.is_file())
+
+    def test_missing_fixtures_cannot_pass(self):
+        self.fixtures_for([
+            ("missing-input", 1, [(1, None, b"")]),
+            ("missing-answer", 1, [(1, b"", None)]),
+        ])
+        result = self.run_runner()
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("0/2", result.stdout)
+        self.assertIn("1.in", result.stdout)
+        self.assertIn("1.out", result.stdout)
 
 
 if __name__ == "__main__":
