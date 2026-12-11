@@ -2,12 +2,53 @@
 #include "Storage.hpp"
 #include "Utils.hpp"
 #include <algorithm>
+#include <cstdio>
+#include <limits>
+#include <stdexcept>
 #include <string>
 
-BlockListManager<Book> BookDataManager("Book.data", MAX_INDEX_LEN, MAX_ENTRIES_PER_BLOCK);
+namespace {
+struct LegacyBook {
+    char isbn[MAX_INDEX_LEN];
+    char name[MAX_INDEX_LEN];
+    char author[MAX_INDEX_LEN];
+    char keyword[MAX_INDEX_LEN];
+    int price_up;
+    int price_down;
+    int quantity;
+
+    bool operator<(const LegacyBook& other) const { return std::strcmp(isbn, other.isbn) < 0; }
+    bool operator==(const LegacyBook& other) const { return std::strcmp(isbn, other.isbn) == 0; }
+};
+
+const char* book_data_path() {
+    const char* path = "BooksV2.data";
+    if (std::ifstream(path).good() || !std::ifstream("Book.data").good()) return path;
+
+    const char* temporary = "BooksV2.tmp.data";
+    std::remove(temporary);
+    {
+        BlockListManager<LegacyBook> legacy("Book.data", MAX_INDEX_LEN, MAX_ENTRIES_PER_BLOCK, true);
+        BlockListManager<Book> target(temporary, MAX_INDEX_LEN, MAX_ENTRIES_PER_BLOCK);
+        legacy.forEachEntry([&target](const LegacyBook& source) {
+            Book book(source.isbn);
+            std::memcpy(book.name, source.name, sizeof(book.name));
+            std::memcpy(book.author, source.author, sizeof(book.author));
+            std::memcpy(book.keyword, source.keyword, sizeof(book.keyword));
+            book.price = Money::from_cents(source.price_up * 10000000LL + source.price_down);
+            book.quantity = source.quantity > 0 ? source.quantity : 0;
+            if (!target.insertEntry(book)) throw std::runtime_error("Duplicate ISBN in Book.data");
+        });
+    }
+    if (std::rename(temporary, path) != 0) throw std::runtime_error("Unable to migrate book data");
+    return path;
+}
+} // namespace
+
+BlockListManager<Book> BookDataManager(book_data_path(), MAX_INDEX_LEN, MAX_ENTRIES_PER_BLOCK);
 
 // 构造函数实现
-Book::Book(const std::string& i) : price_up(0), price_down(0) , quantity(0) {
+Book::Book(const std::string& i) {
     std::strncpy(isbn, i.c_str(), MAX_INDEX_LEN - 1);
     isbn[MAX_INDEX_LEN - 1] = '\0';
 }
@@ -26,14 +67,14 @@ std::string Book::get_index() const {
 
 // 库存操作
 bool Book::increase_quantity(int num) {
-    if (num <= 0) return false;
+    if (num <= 0 || quantity > std::numeric_limits<std::uint64_t>::max() - num) return false;
     quantity += num;
     update_book(*this);
     return true;
 }
 
 bool Book::decrease_quantity(int num) {
-    if (num <= 0 || quantity < num) return false;
+    if (num <= 0 || quantity < static_cast<std::uint64_t>(num)) return false;
     quantity -= num;
     update_book(*this);
     return true;
@@ -83,25 +124,8 @@ bool Book::set_author(const std::string& new_author) {
 }
 
 bool Book::set_keyword(const std::string& new_keyword) {
-    // 检查关键词是否有重复
-    std::string temp = new_keyword;
-    size_t pos = 0;
     std::vector<std::string> keywords;
-    while ((pos = temp.find('|')) != std::string::npos) {
-        std::string kw = temp.substr(0, pos);
-        if (std::find(keywords.begin(), keywords.end(), kw) != keywords.end()) {
-            return false; // 存在重复关键词
-        }
-        keywords.push_back(kw);
-        temp.erase(0, pos + 1);
-    }
-    // 处理最后一个关键词
-    if (!temp.empty()) {
-        if (std::find(keywords.begin(), keywords.end(), temp) != keywords.end()) {
-            return false;
-        }
-        keywords.push_back(temp);
-    }
+    if (!checkKeyword(new_keyword, &keywords)) return false;
 
     // 修改KW-ISBN文件
       //删
@@ -121,8 +145,8 @@ bool Book::set_keyword(const std::string& new_keyword) {
         }
     }
         //添加
-        for (int i = 0; i < keywords.size(); ++i) {
-            KeyW_to_ISBN KI(keywords[i], std::string(isbn));
+        for (const auto& word : keywords) {
+            KeyW_to_ISBN KI(word, std::string(isbn));
             updateKI(KI);
         }
 
@@ -133,10 +157,8 @@ bool Book::set_keyword(const std::string& new_keyword) {
     return true;
 }
 
-bool Book::set_price(const long long & newp) {
-    if (newp < 0) return false;
-    price_up = newp / 10000000;
-    price_down = newp % 10000000;
+bool Book::set_price(const Money& new_price) {
+    price = new_price;
     update_book(*this);
     return true;
 }
@@ -219,6 +241,23 @@ bool print_book(const std::string &book_id) {
     } else return false;
 }
 
+bool print_books(const std::vector<std::string>& sorted_ids) {
+    bool printed = false;
+    if (sorted_ids.size() < 5000) {
+        for (const auto& isbn : sorted_ids) printed = print_book(isbn) || printed;
+    } else {
+        auto id = sorted_ids.begin();
+        for_each_book([&](const Book& book) {
+            while (id != sorted_ids.end() && *id < book.isbn) ++id;
+            if (id != sorted_ids.end() && *id == book.isbn) {
+                std::cout << book;
+                printed = true;
+            }
+        });
+    }
+    return printed;
+}
+
 bool delete_isbn(const std::string& book_id) {
     std::vector<Book> target;
     BookDataManager.findEntry(book_id, target);
@@ -231,9 +270,7 @@ bool delete_isbn(const std::string& book_id) {
 }
 
 void update_book(const Book &_book) {
-    delete_isbn(std::string(_book.isbn));
-    BookDataManager.insertEntry(_book);
-    return;
+    if (!BookDataManager.replaceEntry(_book)) BookDataManager.insertEntry(_book);
 }
 
 bool show_all() {
@@ -242,4 +279,8 @@ bool show_all() {
     } else {
         return false;
     }
+}
+
+void for_each_book(const std::function<void(const Book&)>& visit) {
+    BookDataManager.forEachEntry(visit);
 }

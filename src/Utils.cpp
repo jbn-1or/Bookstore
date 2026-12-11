@@ -1,7 +1,9 @@
 #include "Utils.hpp"
 #include "Storage.hpp"
 
+#include <algorithm>
 #include <cctype>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -43,7 +45,7 @@ bool checkPrivilege(const std::string & input) {
 }
 
 bool checkISBN(const std::string & input) {
-    if (input.size() > 20) {
+    if (input.empty() || input.size() > 20) {
         return false;
     }
     for (char c : input) {
@@ -67,27 +69,33 @@ bool checkBookName_or_Author(const std::string & input) {
     return true;
 }
 
-bool checkKeyword(const std::string & input) {
-    if (input.size() > 60) {
-        return false;
-    }
-    for (char c : input) {
-        char ch = static_cast<char>(c);
-        if (! ((ch >= 33 && ch <= 126) && (ch != '"'))) {
+bool checkKeyword(const std::string & input, std::vector<std::string> *keywords) {
+    if (input.empty() || !checkBookName_or_Author(input)) return false;
+
+    std::vector<std::string> parts;
+    std::size_t start = 0;
+    while (true) {
+        const std::size_t end = input.find('|', start);
+        const std::string part = input.substr(start, end - start);
+        if (part.empty() || std::find(parts.begin(), parts.end(), part) != parts.end()) {
             return false;
         }
+        parts.push_back(part);
+        if (end == std::string::npos) break;
+        start = end + 1;
     }
+    if (keywords) keywords->swap(parts);
     return true;
 }
 
 bool checkQuantity(const std::string & input, int & num) {
-    if (input.size() > 10) {
+    if (input.empty() || input.size() > 10) {
         return false;
     }
     num = 0;
     for (char c : input) {
         char ch = static_cast<char>(c) - '0';
-        if (! (ch >= 0 && ch <= 9)) {
+        if (ch < 0 || ch > 9 || num > (std::numeric_limits<int>::max() - ch) / 10) {
             return false;
         }
         num = num * 10 + ch;
@@ -95,50 +103,81 @@ bool checkQuantity(const std::string & input, int & num) {
     return true;
 }
 
-bool checkPrice_or_TotalCost(const std::string & input, long long & num) {
-    if (input.size() > 13) {
-        return false;
-    }
-    num = 0;
+bool checkPrice_or_TotalCost(const std::string & input, Money & num, bool requirePositive) {
+    if (input.empty() || input.size() > 13) return false;
+    Money parsed;
     bool hasDot = false;
-    int digitsAfterDot = 0;
-
+    bool hasDigit = false;
+    std::uint64_t place = Money::scale;
     for (char c : input) {
         if (c == '.') {
-            if (hasDot) return false; // 只能有一个小数点
+            if (hasDot) return false;
             hasDot = true;
             continue;
         }
-        if (!std::isdigit(static_cast<char>(c))) {
-            return false; // 非数字且非小数点
-        }
-        int digit = c - '0';
+        if (c < '0' || c > '9') return false;
+        const unsigned int digit = c - '0';
+        hasDigit = true;
         if (!hasDot) {
-            // 小数点前的部分
-            num = num * 10 + digit;
+            parsed.whole = parsed.whole * 10 + digit;
         } else {
-            // 小数点后的部分，最多两位
-            if (digitsAfterDot < 2) {
-                num = num * 10 + digit;
-                digitsAfterDot++;
-            }
+            place /= 10;
+            parsed.fraction += digit * place;
         }
     }
-    // 如果没有小数点乘以100
-    if (!hasDot) {
-        num *= 100;
-    }
-    // 如果有小数点但不足两位，补零
-    else {
-        while (digitsAfterDot < 2) {
-            num *= 10;
-            digitsAfterDot++;
-        }
-    }
+    if (!hasDigit || (requirePositive && parsed.whole == 0 && parsed.fraction == 0)) return false;
+    num = parsed;
     return true;
 }
 
-BlockListManager<KeyW_to_ISBN> KIManager("Keyword-ISBN.data", MAX_INDEX_LEN, MAX_ENTRIES_PER_BLOCK);
+namespace {
+template<class Entry, class IndexBook>
+std::string prepare_index(const std::string& path, IndexBook index_book) {
+    if (std::ifstream(path).good()) return path;
+
+    const auto temporary = path + ".tmp.data";
+    std::remove(temporary.c_str());
+    {
+        BlockListManager<Entry> index(temporary, MAX_INDEX_LEN, MAX_ENTRIES_PER_BLOCK);
+        for_each_book([&](const Book& book) { index_book(index, book); });
+    }
+    if (std::rename(temporary.c_str(), path.c_str()) != 0) {
+        throw std::runtime_error("Unable to rebuild " + path);
+    }
+    return path;
+}
+
+BlockListManager<KeyW_to_ISBN>& keyword_index() {
+    static BlockListManager<KeyW_to_ISBN> index(
+        prepare_index<KeyW_to_ISBN>("Keyword-ISBN-V2.data", [](BlockListManager<KeyW_to_ISBN>& target, const Book& book) {
+            const std::string keywords(book.keyword);
+            std::size_t start = 0;
+            while (start < keywords.size()) {
+                const auto end = keywords.find('|', start);
+                if (end != start) target.insertEntry(KeyW_to_ISBN(keywords.substr(start, end - start), book.isbn));
+                if (end == std::string::npos) break;
+                start = end + 1;
+            }
+        }), MAX_INDEX_LEN, MAX_ENTRIES_PER_BLOCK);
+    return index;
+}
+
+BlockListManager<Name_to_ISBN>& name_index() {
+    static BlockListManager<Name_to_ISBN> index(
+        prepare_index<Name_to_ISBN>("Name-ISBN-V2.data", [](BlockListManager<Name_to_ISBN>& target, const Book& book) {
+            if (book.name[0]) target.insertEntry(Name_to_ISBN(book.name, book.isbn));
+        }), MAX_INDEX_LEN, MAX_ENTRIES_PER_BLOCK);
+    return index;
+}
+
+BlockListManager<Author_to_ISBN>& author_index() {
+    static BlockListManager<Author_to_ISBN> index(
+        prepare_index<Author_to_ISBN>("Author-ISBN-V2.data", [](BlockListManager<Author_to_ISBN>& target, const Book& book) {
+            if (book.author[0]) target.insertEntry(Author_to_ISBN(book.author, book.isbn));
+        }), MAX_INDEX_LEN, MAX_ENTRIES_PER_BLOCK);
+    return index;
+}
+} // namespace
 
 KeyW_to_ISBN::KeyW_to_ISBN(const std::string & kw, const std::string & i) {
     std::strncpy(keyW, kw.c_str(), MAX_INDEX_LEN - 1);
@@ -172,23 +211,20 @@ bool findkeyW(const std::string & kw, std::vector<std::string> &ISBNs) {
     std::vector<KeyW_to_ISBN> KIs;
     ISBNs.clear();
     KIs.clear();
-    KIManager.findEntry(kw, KIs);
-    for (int i = 0; i < KIs.size(); ++i) {
-        ISBNs.push_back(KIs[i].ISBN);
+    keyword_index().findEntry(kw, KIs);
+    for (const auto& match : KIs) {
+        ISBNs.push_back(match.ISBN);
     }
     return !KIs.empty();
 }
 
 void updateKI(const KeyW_to_ISBN & ki) {
-    KIManager.insertEntry(ki);
+    keyword_index().insertEntry(ki);
 }
 
 void deleteKI(const KeyW_to_ISBN & ki) {
-    KIManager.deleteEntry(ki);
+    keyword_index().deleteEntry(ki);
 }
-
-BlockListManager<Name_to_ISBN> NIManager("Name-ISBN.data", MAX_INDEX_LEN, MAX_ENTRIES_PER_BLOCK);
-
 
 Name_to_ISBN::Name_to_ISBN(const std::string &na, const std::string &i) {
     std::strncpy(Name, na.c_str(), MAX_INDEX_LEN - 1);
@@ -218,30 +254,28 @@ bool Name_to_ISBN::operator== (const Name_to_ISBN &other) const {
     }
 }
 
-bool findName(const std::string &na, std::vector<string> &ISBNs) {
+bool findName(const std::string &na, std::vector<std::string> &ISBNs) {
     std::vector<Name_to_ISBN> NIs;
     ISBNs.clear();
     NIs.clear();
-    NIManager.findEntry(na, NIs);
-    for (int i = 0; i < NIs.size(); ++i) {
-        ISBNs.push_back(NIs[i].ISBN);
+    name_index().findEntry(na, NIs);
+    for (const auto& match : NIs) {
+        ISBNs.push_back(match.ISBN);
     }
     return !NIs.empty();
 }
 
 void updateNI(const Name_to_ISBN &ni) {
-    NIManager.insertEntry(ni);
+    name_index().insertEntry(ni);
 }
 
 void deleteNI(const Name_to_ISBN &ni) {
-    NIManager.deleteEntry(ni);
+    name_index().deleteEntry(ni);
 }
 
 void show_all_name() {
-    NIManager.printAllEntries();
+    name_index().printAllEntries();
 }
-
-BlockListManager<Author_to_ISBN> AIManager("Author-ISBN.data", MAX_INDEX_LEN, MAX_ENTRIES_PER_BLOCK);
 
 Author_to_ISBN::Author_to_ISBN(const std::string &au, const std::string &i) {
     std::strncpy(Author, au.c_str(), MAX_INDEX_LEN - 1);
@@ -271,21 +305,21 @@ bool Author_to_ISBN::operator== (const Author_to_ISBN &other) const {
     }
 }
 
-bool findAuthor(const std::string &au, std::vector<string> &ISBNs) {
+bool findAuthor(const std::string &au, std::vector<std::string> &ISBNs) {
     std::vector<Author_to_ISBN> AIs;
     ISBNs.clear();
     AIs.clear();
-    AIManager.findEntry(au, AIs);
-    for (int i = 0; i < AIs.size(); ++i) {
-        ISBNs.push_back(AIs[i].ISBN);
+    author_index().findEntry(au, AIs);
+    for (const auto& match : AIs) {
+        ISBNs.push_back(match.ISBN);
     }
     return !AIs.empty();
 }
 
 void updateAI(const Author_to_ISBN &ai) {
-    AIManager.insertEntry(ai);
+    author_index().insertEntry(ai);
 }
 
 void deleteAI(const Author_to_ISBN &ai) {
-    AIManager.deleteEntry(ai);
+    author_index().deleteEntry(ai);
 }

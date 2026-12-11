@@ -1,5 +1,6 @@
 #pragma once
 
+#include <fstream>
 #include <string>
 
 struct Log {
@@ -11,4 +12,14 @@ struct Log {
     Log() = default;
     Log(const std::string& t, const std::string& op_id, const std::string& op, const std::string& det);
     std::string to_string() const;  // 转换为存储格式字符串
+};
+
+class AuditLog {
+    std::ofstream output;
+
+public:
+    AuditLog();
+    void record(int privilege, const std::string& actor,
+                const std::string& operation, const std::string& details);
+    void report(bool employees_only);
 };

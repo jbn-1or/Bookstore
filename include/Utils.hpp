@@ -4,6 +4,7 @@
 #include "Storage.hpp"
 #include <ostream>
 #include <string>
+#include <vector>
 
 //检查字符情况的类
 bool checkUserID_or_Password(const std::string &);
@@ -11,9 +12,9 @@ bool checkUsername(const std::string &);
 bool checkPrivilege(const std::string &);
 bool checkISBN(const std::string &);
 bool checkBookName_or_Author(const std::string &);
-bool checkKeyword(const std::string &);
+bool checkKeyword(const std::string &, std::vector<std::string> *keywords = nullptr);
 bool checkQuantity(const std::string &, int &);
-bool checkPrice_or_TotalCost(const std::string &, long long &);
+bool checkPrice_or_TotalCost(const std::string &, Money &, bool requirePositive = false);
 
 
 //查找的辅助类
@@ -45,7 +46,7 @@ class Name_to_ISBN {
     bool operator== (const Name_to_ISBN & other) const;
 };
 
-inline std::ostream & operator<<(std::ostream &os, Name_to_ISBN & NI) {
+inline std::ostream & operator<<(std::ostream &os, const Name_to_ISBN & NI) {
     os << std::string(NI.ISBN) << "\t" << std::string(NI.Name) << std::endl;
     return os;
 }

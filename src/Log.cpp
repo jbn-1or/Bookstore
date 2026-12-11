@@ -1,4 +1,7 @@
 #include "Log.hpp"
+#include <ctime>
+#include <iomanip>
+#include <iostream>
 #include <sstream>
 
 // 构造函数：初始化日志的所有字段
@@ -17,4 +20,31 @@ std::string Log::to_string() const {
        << operation << "\t"
        << details << "\n";
     return ss.str();
+}
+
+namespace {
+const char* const audit_path = "Audit.data";
+}
+
+AuditLog::AuditLog() : output(audit_path, std::ios::app) {}
+
+void AuditLog::record(int privilege, const std::string& actor,
+                      const std::string& operation, const std::string& details) {
+    const auto now = std::time(nullptr);
+    std::ostringstream time;
+    if (const auto* local = std::localtime(&now)) {
+        time << std::put_time(local, "%Y-%m-%d %H:%M:%S");
+    }
+    output << privilege << '\t' << Log(time.str(), actor, operation, details).to_string();
+    output.flush();
+}
+
+void AuditLog::report(bool employees_only) {
+    std::cout << "Time\tOperator\tOperation\tDetails\n";
+    std::ifstream input(audit_path);
+    std::string line;
+    while (std::getline(input, line)) {
+        if (line.size() < 2 || line[1] != '\t') continue;
+        if (!employees_only || line[0] == '3') std::cout << line.substr(2) << '\n';
+    }
 }

@@ -109,8 +109,8 @@ bool UserManager::get_select_book(Book &bk) {
 }
 
 void UserManager::update_book_stack(const Book & bk, const Book & newbook) {
-    for (int i = 0; i < select_book_stack.size(); ++i) {
-        if (select_book_stack[i] == bk) {
+    for (std::size_t i = 0; i < select_book_stack.size(); ++i) {
+        if (has_selected[i] && select_book_stack[i] == bk) {
             select_book_stack[i] = newbook;
         }
     }
@@ -131,7 +131,7 @@ bool UserManager::login(const std::string& user_id, const std::string& pwd) {
     if (!load_user(user_id, user)) {
         return false;
     }
-    if ((!login_stack.empty() && login_stack.back().get_privilege() <= user.get_privilege()) && !user.verify_password(pwd)) {
+    if (pwd.empty() ? get_current_privilege() <= user.get_privilege() : !user.verify_password(pwd)) {
         return false;
     }
     login_stack.push_back(user);
@@ -190,17 +190,16 @@ bool UserManager::change_password(const std::string& user_id, const std::string&
     if (!load_user(user_id, user)) {
         return false;
     }
-    // 最高权限可跳过旧密码验证
-    if (this->get_current_privilege() != 7 && !user.verify_password(old_pwd)) {
+    if (old_pwd.empty() ? get_current_privilege() != 7 : !user.verify_password(old_pwd)) {
         return false;
     }
     delete_user_file(user_id);
     user.set_password(new_pwd);
     save_user(user);
     // 更改栈上的用户
-    for (int i = 0; i < login_stack.size(); ++i) {
-        if (login_stack[i].get_index() == user_id) {
-            login_stack[i] = user;
+    for (auto& logged_in : login_stack) {
+        if (logged_in.get_index() == user_id) {
+            logged_in = user;
         }
     }
     return true;

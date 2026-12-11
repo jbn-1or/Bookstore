@@ -6,6 +6,7 @@
 #include <vector>
 
 #include "Book.hpp"
+#include "Log.hpp"
 #include "Parser.hpp"
 #include "Storage.hpp"
 #include "Transaction.hpp"
@@ -13,30 +14,38 @@
 #include "Utils.hpp"
 
 int main() {
+    std::ios::sync_with_stdio(false);
     UserManager UM;
-    TransManager TM("Transfer.data");
+    TransManager TM;
+    AuditLog audit;
     UM.init_root();
-    InputResult in;
-    do {
-        std::string input;
-        if (!std::getline(std::cin, input)) {
-            return 0;
+    std::string input;
+    while (readCommand(std::cin, input)) {
+        const InputResult in = inputHandle(input);
+        if (!in.valid) {
+            std::cout << "Invalid\n";
+            continue;
         }
-        in = inputHandle(input);
-    } while (in.wordCount == 0);
-    while (!(in.wordCount == 1 && (in.words[0] == "quit" || in.words[0] == "exit"))) {
+        if (in.wordCount == 0) continue;
+        if (in.wordCount == 1 && (in.words[0] == "quit" || in.words[0] == "exit")) break;
+        const auto actor = UM.get_current_user_id();
+        const int privilege = UM.get_current_privilege();
+        const auto record = [&](const std::string& details) {
+            audit.record(privilege, actor, in.words[0], details);
+        };
+
         if (in.words[0] == "su") {
             if (in.wordCount == 2) {
                 if (!checkUserID_or_Password(in.words[1]) 
                         || !UM.login(in.words[1], "")) {
                     std::cout << "Invalid\n";
-                }
+                } else record(in.words[1]);
             } else if (in.wordCount == 3) {
                 if (!checkUserID_or_Password(in.words[1]) 
                         || !checkUserID_or_Password(in.words[2]) 
                         || !UM.login(in.words[1], in.words[2])) {
                     std::cout << "Invalid\n";
-                }
+                } else record(in.words[1]);
             } else {
                 std::cout << "Invalid\n";
             }
@@ -45,7 +54,7 @@ int main() {
             if (in.wordCount != 1 || UM.get_current_privilege() == 0 
                     || !UM.logout()) {
                 std::cout << "Invalid\n";
-            }
+            } else record("");
 
         } else if (in.words[0] == "register") {
             if (in.wordCount != 4 || !checkUserID_or_Password(in.words[1]) 
@@ -54,7 +63,7 @@ int main() {
                 std::cout << "Invalid\n";
             } else if (!UM.register_user(in.words[1],in.words[2],1,in.words[3])) {
                 std::cout << "Invalid\n";
-            }
+            } else record(in.words[1]);
 
         } else if (in.words[0] == "passwd") {
             if (in.wordCount == 3 && UM.get_current_privilege() == 7) {
@@ -62,14 +71,14 @@ int main() {
                         || !checkUserID_or_Password(in.words[2])
                         || !UM.change_password(in.words[1], "", in.words[2])) {
                     std::cout << "Invalid\n";
-                }
+                } else record(in.words[1]);
             } else if (in.wordCount == 4) {
                 if (UM.get_current_privilege() == 0 || !checkUserID_or_Password(in.words[1])
                         || !checkUserID_or_Password(in.words[2])
                         || !checkUserID_or_Password(in.words[3])
                         || !UM.change_password(in.words[1], in.words[2], in.words[3])) {
                     std::cout << "Invalid\n";      
-                }
+                } else record(in.words[1]);
             } else {
                 std::cout << "Invalid\n";
             }
@@ -83,7 +92,7 @@ int main() {
                 std::cout << "Invalid\n";
             } else if (!UM.create_user(in.words[1], in.words[2], in.words[3][0] - '0', in.words[4])) {
                     std::cout << "Invalid\n";
-                } 
+            } else record(in.words[1]);
 
         } else if (in.words[0] == "delete") {
             if (in.wordCount != 2 || UM.get_current_privilege() != 7
@@ -91,10 +100,10 @@ int main() {
                 std::cout << "Invalid\n";
             } else if (!UM.delete_user(in.words[1])) {
                 std::cout << "Invalid\n";
-            }
+            } else record(in.words[1]);
 
-        } else if ( (in.wordCount == 1 && in.words[0] == "show")
-                 || in.words[0] == "show" && in.wordCount ==2 && in.words[1] != "finance") {
+        } else if (in.words[0] == "show"
+                   && (in.wordCount == 1 || (in.wordCount == 2 && in.words[1] != "finance"))) {
             if (UM.get_current_privilege() == 0) {
                 std::cout << "Invalid\n";
             } else {
@@ -111,52 +120,12 @@ int main() {
                         if (!print_book(value)) {
                             std::cout << "\n";
                         }
-                    } else if (type == 2) { //name
-                        std::vector<std::string> ISBNs;
-                        ISBNs.clear();
-                        findName(value,ISBNs);
-                        std::sort(ISBNs.begin(), ISBNs.end());
-                        // auto last = std::unique(ISBNs.begin(), ISBNs.end());
-                        // ISBNs.erase(last, ISBNs.end());
-                        bool empty = true;
-                        for (size_t i = 0; i < ISBNs.size(); ++i) {
-                            if (print_book(ISBNs[i])) {
-                                empty = false;
-                            }
-                        }
-                        if (empty) {
-                            std::cout << "\n";
-                        }
-                    } else if (type == 3) { //author
-                        std::vector<std::string> ISBNs;
-                        ISBNs.clear();
-                        findAuthor(value, ISBNs);
-                        std::sort(ISBNs.begin(), ISBNs.end());
-                        // auto last = std::unique(ISBNs.begin(), ISBNs.end());
-                        // ISBNs.erase(last, ISBNs.end());
-                        bool empty = true;
-                        for (size_t i = 0; i < ISBNs.size(); ++i) {
-                            empty = false;
-                            print_book(ISBNs[i]);
-                        }
-                        if (empty) {
-                            std::cout << "\n";
-                        }
-                    } else if (type == 4) { //keyword
-                        std::vector<std::string> ISBNs;
-                        ISBNs.clear();
-                        findkeyW(value, ISBNs);
-                        std::sort(ISBNs.begin(), ISBNs.end());
-                        // auto last = std::unique(ISBNs.begin(), ISBNs.end());
-                        // ISBNs.erase(last, ISBNs.end());
-                        bool empty = true;
-                        for (size_t i = 0; i < ISBNs.size(); ++i) {
-                            empty = false;
-                            print_book(ISBNs[i]);
-                        }
-                        if (empty) {
-                            std::cout << "\n";
-                        }
+                    } else {
+                        std::vector<std::string> isbns;
+                        if (type == 2) findName(value, isbns);
+                        else if (type == 3) findAuthor(value, isbns);
+                        else findkeyW(value, isbns);
+                        if (!print_books(isbns)) std::cout << '\n';
                     }
                 }
             }
@@ -178,13 +147,10 @@ int main() {
                         strcpy(ta.isbn, newbk.isbn);
                         std::strncpy(ta.operator_id, UM.get_current_user_id().c_str(), MAX_INDEX_LEN - 1);
                         ta.operator_id[MAX_INDEX_LEN - 1] = '\0';
-                        ta.amount = (1LL * bk.price_up * UP + bk.price_down) * num * 1LL;
-                        TM.addRecorg(ta);
-                        long long total_price = (1LL * bk.price_up * UP + bk.price_down) * num * 1LL;
-                        long long price_int = total_price / 100;
-                        int price_dec = total_price % 100;
-                        std::cout << price_int << "."
-                            << std::setw(2) << std::setfill('0') << price_dec << "\n";
+                         ta.amount = bk.price * num;
+                         TM.append(ta);
+                         record(in.words[1] + " " + in.words[2]);
+                         std::cout << ta.amount.format() << '\n';
                     } else {
                         std::cout << "Invalid\n";
                     }       
@@ -199,91 +165,56 @@ int main() {
                 std::cout << "Invalid\n";
             } else if (load_book(in.words[1], bk)) {
                 UM.select_book(bk);
+                record(in.words[1]);
             } else {
                 Book new_book(in.words[1]); //新建书
                 update_book(new_book);
                 UM.select_book(new_book);
+                record(in.words[1]);
             }
 
         } else if (in.words[0] == "modify") {
-            if (UM.get_current_privilege() < 3 || UM.has_selected.empty() || !UM.has_selected.back()) {
+            if (in.wordCount < 2 || in.wordCount > 6 || UM.get_current_privilege() < 3
+                    || UM.has_selected.empty() || !UM.has_selected.back()) {
                 std::cout << "Invalid\n";
             } else {
-                int times = in.wordCount - 1;
-                if (times > 5) {
+                Book old_book;
+                UM.get_select_book(old_book);
+                std::string changes[6]; // Indexed by the option type from parseInfo_modify.
+                Money price;
+                bool valid = true;
+                // The setters write to disk, so validate every option before calling any of them.
+                for (int i = 1; i < in.wordCount; ++i) {
+                    std::string value;
+                    const int type = parseInfo_modify(in.words[i], value);
+                    if (type == 0 || !changes[type].empty()
+                            || (type == 1 && (value == old_book.isbn || find_book(value)))
+                            || (type == 5 && !checkPrice_or_TotalCost(value, price))) {
+                        valid = false;
+                        break;
+                    }
+                    changes[type] = value;
+                }
+                if (!valid) {
                     std::cout << "Invalid\n";
                 } else {
-                    std::string values[5] = {};
-                    std::vector<int> type;
-                    bool flag = true;
-                    for (int i = 1; i <= times; ++i) {
-                        int tmp = parseInfo_modify(in.words[i], values[i - 1]);
-                        if (tmp == 0) {
-                            flag = false;
-                            break;
-                        }
-                        for (size_t j = 0; j < type.size(); ++j) {
-                            if (tmp == type[j]) {
-                                flag = false;
-                                break;
-                            }
-                        }
-                        if (flag) {
-                            type.push_back(tmp);
-                        } else break;
-                    }
-                    if (!flag) {
-                        std::cout << "Invalid\n";
-                    } else {
-                        Book bk, old_bk;
-                        UM.get_select_book(bk);
-                        old_bk = bk;
-                        bool ok = true;
-                        int isbn_idx = -1;
-
-                        // 先应用非 ISBN 的修改
-                        for (int i = 0; i < times; ++i) {
-                            if (type[i] == 1) { isbn_idx = i; continue; }
-                            if (type[i] == 2) {
-                                if (!bk.set_name(values[i])) { ok = false; break; }
-                            } else if (type[i] == 3) {
-                                if (!bk.set_author(values[i])) { ok = false; break; }
-                            } else if (type[i] == 4) {
-                                if (!bk.set_keyword(values[i])) { ok = false; break; }
-                            } else if (type[i] == 5) {
-                                long long p = 0;
-                                if (!checkPrice_or_TotalCost(values[i], p) || !bk.set_price(p)) {
-                                    ok = false; break;
-                                }
-                            }
-                        }
-
-                        if (!ok) {
-                            std::cout << "Invalid\n";
-                        } else {
-                            // 最后处理 ISBN（如果有）
-                            if (isbn_idx != -1) {
-                                if (!bk.set_isbn(values[isbn_idx])) {
-                                    std::cout << "Invalid\n";
-                                    ok = false;
-                                }
-                            }
-                            // 若全部成功，刷新选中书以同步 UM 状态与存储
-                            if (ok) {
-                                UM.select_book(bk);
-                                UM.update_book_stack(old_bk, bk);
-                            }
-                        }
-                    }
+                    Book bk = old_book;
+                    if (!changes[2].empty()) bk.set_name(changes[2]);
+                    if (!changes[3].empty()) bk.set_author(changes[3]);
+                    if (!changes[4].empty()) bk.set_keyword(changes[4]);
+                    if (!changes[5].empty()) bk.set_price(price);
+                    if (!changes[1].empty()) bk.set_isbn(changes[1]);
+                    UM.update_book_stack(old_book, bk);
+                    record(std::string(old_book.isbn) + (changes[1].empty() ? "" : " -> " + changes[1]));
                 }
             }
 
         } else if (in.words[0] == "import") {
             Book bk;
             int quan;
-            long long num;
+            Money cost;
             if (in.wordCount != 3 || UM.get_current_privilege() < 3 || UM.has_selected.empty() || !UM.has_selected.back()
-                    || !checkQuantity(in.words[1], quan) || !checkPrice_or_TotalCost(in.words[2], num)) {
+                    || !checkQuantity(in.words[1], quan) || !checkPrice_or_TotalCost(in.words[2], cost, true)) {
                 std::cout << "Invalid\n";
             } else {
                 if (UM.get_select_book(bk)) {
@@ -296,8 +227,9 @@ int main() {
                         strcpy(ta.isbn, bk.isbn);
                         std::strncpy(ta.operator_id, UM.get_current_user_id().c_str(), MAX_INDEX_LEN - 1);
                         ta.operator_id[MAX_INDEX_LEN - 1] = '\0';
-                        ta.amount = -num;
-                        TM.addRecorg(ta);
+                         ta.amount = cost;
+                         TM.append(ta);
+                         record(std::string(bk.isbn) + " " + in.words[1]);
                     } else {
                         std::cout << "Invalid\n";
                     }
@@ -310,30 +242,28 @@ int main() {
             if (UM.get_current_privilege() != 7) {
                 std::cout << "Invalid\n";
             } else if (in.wordCount == 2) {
-                TM.searchAllRecord();
+                TM.show_all();
             } else if (in.wordCount == 3 && checkQuantity(in.words[2], num)) {
-                if (!TM.seatchRecord(num)) {
+                if (!TM.show_recent(num)) {
                     std::cout << "Invalid\n";
                 }
             } else {
                 std::cout << "Invalid\n";
             }
         } else if (in.words[0] == "log") {
-            //todo
-        } else if (in.words[0] == "report" && in.wordCount > 1 && in.words[1] == "finance") {
-            //todo
-        } else if (in.words[0] == "report" && in.wordCount > 1 && in.words[1] == "employee") {
-            //todo
+            if (privilege == 7 && in.wordCount == 1) {
+                audit.report(false);
+                TM.report();
+            } else std::cout << "Invalid\n";
+        } else if (in.words[0] == "report") {
+            if (privilege == 7 && in.wordCount == 2 && in.words[1] == "finance") {
+                TM.report();
+            } else if (privilege == 7 && in.wordCount == 2 && in.words[1] == "employee") {
+                audit.report(true);
+            } else std::cout << "Invalid\n";
         } else {
             std::cout << "Invalid\n";
         }
-        do {
-            std::string input;
-            if (!std::getline(std::cin, input)) {
-                return 0;
-            }
-            in = inputHandle(input);
-        } while (in.wordCount == 0);
     }
     return 0;
 }
